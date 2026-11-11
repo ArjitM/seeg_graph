@@ -33,7 +33,7 @@ numpy, scipy, pandas, helper_methods.py, and sz_spread.py.
 """
 __author__ = "Arjit Misra"
 __email__ = ["arjitm@uchicago.edu", "arjitm2@illinois.edu"]
-__version__ = "2026-Oct-23"
+__version__ = "2026-Nov-11"
 
 import warnings
 warnings.filterwarnings("ignore")
@@ -460,24 +460,28 @@ def ictal(raw, source, output_dir, options, bp_args):
         #     results.append(result)
         # recruitment = pd.concat(results)
 
-        result = detect_recruitment(
-            raw,
-            onset_s=onset,
-            picks=None,  # All retained channels except those in info["bads"].
-            threshold=2.0,  # Strictly greater than two baseline SDs.
-            consecutive=3,  # Three uninterrupted 1-second windows.
-            min_measures=2,  # At least two of the seven detectors must trigger.
-        )
-        save_recruitment(result, f'{output_dir}/{Path(source).stem}')
-        # recruitment.to_csv(output_dir / f'{Path(source).stem}_recruitment.csv', index=False)
-        # metadata['recruitment'] = {'baseline_s': baseline, 'search_end_s': end,
-        #                           'reference': 'annotated_onset', 'measure': options.recruitment_bands,
-        #                           'window_s': 1.0, 'step_s': 0.25, 'threshold_z': 3.0,
-        #                           'min_duration_s': 2.0, 'max_gap_s': 0.5}
-        metadata['recruitment'] = {'baseline_s': baseline, 'search_end_s': end,
-                                  'reference': 'annotated_onset', 'measure': 'See Salami et al',
-                                  'window_s': 1.0, 'threshold_z': 2.0,
-                                  'min_duration_s': 3.0}
+        try:
+            result = detect_recruitment(
+                raw,
+                onset_s=onset,
+                picks=None,  # All retained channels except those in info["bads"].
+                threshold=2.0,  # Strictly greater than two baseline SDs.
+                consecutive=3,  # Three uninterrupted 1-second windows.
+                min_measures=2,  # At least two of the seven detectors must trigger.
+            )
+        except ValueError:
+            print(f'{str(source)} recruitment could not be processed. Failing gracefully')
+        else:
+            save_recruitment(result, f'{output_dir}/{Path(source).stem}')
+            # recruitment.to_csv(output_dir / f'{Path(source).stem}_recruitment.csv', index=False)
+            # metadata['recruitment'] = {'baseline_s': baseline, 'search_end_s': end,
+            #                           'reference': 'annotated_onset', 'measure': options.recruitment_bands,
+            #                           'window_s': 1.0, 'step_s': 0.25, 'threshold_z': 3.0,
+            #                           'min_duration_s': 2.0, 'max_gap_s': 0.5}
+            metadata['recruitment'] = {'baseline_s': baseline, 'search_end_s': end,
+                                      'reference': 'annotated_onset', 'measure': 'See Salami et al',
+                                      'window_s': 1.0, 'threshold_z': 2.0,
+                                      'min_duration_s': 3.0}
     return metadata, sz_data['ictal']
 
 
