@@ -58,8 +58,7 @@ if __name__ == "__main__":
 
     output_dir = Path(args.output_dir).resolve()
     if output_dir.joinpath("anat").joinpath("desc-brain_mask.nii.gz").exists():
-        # t1_brain = output_dir.joinpath("anat").joinpath("desc-brain_mask.nii.gz")
-        t1_brain = output_dir / 'registrations' / 'retry' / 'fixed_as_read_by_ANTs.nii.gz'
+        t1_brain = output_dir.joinpath("anat").joinpath("desc-brain_T1w.nii.gz")
 
     else:
         if args.preprocess:
