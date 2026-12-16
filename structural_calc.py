@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 import argparse
 from nibabel.affines import apply_affine
+from dipy.tracking.metrics import length as track_length
 from dipy.tracking.utils import connectivity_matrix, length, subsegment
 from helper_methods import getBipolarChannels, check_streamline_bounds, pad_inferior_z
 
@@ -110,6 +111,7 @@ def create_contact_rois(
         output_dir: Path,
         radius_mm: float,
         bipolar_convert=False,
+        adjacent_prune=True,
 ) -> tuple[np.ndarray, pd.DataFrame]:
     """
     Create individual binary masks and one nonoverlapping label image.
@@ -129,7 +131,7 @@ def create_contact_rois(
         nodes = contacts.copy().reset_index(drop=True)
         nodes["label_id"] = np.arange(1, len(nodes) + 1)
     else:
-        bp_nodes = getBipolarChannels(contacts['name'])
+        bp_nodes = getBipolarChannels(contacts['name'], adjacent_prune=adjacent_prune)
         cc = contacts.set_index('name', inplace=False)
         bp_df = cc.reindex(bp_nodes.get('anode')).reset_index().join(cc.reindex(bp_nodes.get('cathode')).reset_index(),
                                                                      how='inner', lsuffix='_anode', rsuffix='_cathode')
@@ -212,6 +214,70 @@ def create_contact_rois(
     return label_volume, nodes
 
 
+def intervoi_length_mm(sl, labels, i, j, centers):
+    """Arc between the in-label samples nearest the two bipolar centers."""
+    def nearest_indices(label):
+        idx = np.flatnonzero(labels == label)
+        if not len(idx):
+            raise ValueError(f"DIPY reported label {label} but no sampled point matched")
+        distances = np.linalg.norm(sl[idx] - centers[label - 1], axis=1)
+        return idx[distances <= distances.min() + 1e-9]
+
+    # Keep every intermediate point, including background and other VOIs.
+    # For ties (e.g. a repeated visit), take the shortest tied arc once.
+    a, b = nearest_indices(i), nearest_indices(j)
+    distance = min(track_length(sl[min(p, q):max(p, q) + 1]) for p in a for q in b)
+    if not np.isfinite(distance) or distance <= 0:
+        raise ValueError(f"Invalid inter-VOI distance for labels {i}, {j}")
+    return distance
+
+
+def connectivity_with_intervoi_lengths(streamlines, padded_affine, padded_labels, centers,
+                                        batch_size=10000):
+    """Keep only a batch of dense trajectories for indexing with DIPY's edge map."""
+    shape = (len(centers) + 1,) * 2  # Index 0 is background.
+    counts = np.zeros(shape, dtype=np.int64)
+    edge_map = {}
+    sum_inverse = np.zeros(shape)
+    sum_distance = np.zeros(shape)
+    short_count = np.zeros(shape, dtype=np.int64)
+    inv = np.linalg.inv(padded_affine)
+    linear, offset = inv[:3, :3].T.copy(), inv[:3, 3] + 0.5
+    start = 0
+    streamlines = iter(streamlines)
+
+    while batch := list(itertools.islice(streamlines, batch_size)):
+        batch_counts, batch_map = connectivity_matrix(batch, affine=padded_affine,
+                                                      label_volume=padded_labels, inclusive=True,
+                                                      symmetric=True, return_mapping=True)
+        counts += batch_counts
+        point_labels = {}
+        for (i, j), indices in batch_map.items():
+            if i == 0 or j == 0:
+                continue
+            # The original whole-tract lengths use global streamline indices.
+            edge_map.setdefault((i, j), []).extend(start + k for k in indices)
+            for k in indices:
+                sl = batch[k]
+                if k not in point_labels:
+                    # Match DIPY's voxel-center convention on the padded grid.
+                    ijk = np.floor(sl @ linear + offset).astype(np.intp)
+                    point_labels[k] = padded_labels[tuple(ijk.T)]
+                d = intervoi_length_mm(sl, point_labels[k], i, j, centers)
+                sum_inverse[i, j] += 1.0 / d
+                sum_distance[i, j] += d
+                short_count[i, j] += d < 1.0  # QC only, no censoring.
+        start += len(batch)
+
+    mean_distance = np.divide(sum_distance, counts, out=np.zeros(shape), where=counts > 0)
+    extra = {
+        "sum_inverse_length": sum_inverse,
+        "mean_length_mm": mean_distance,
+        "count_under_1mm": short_count,
+    }
+    return counts, edge_map, {key: (m + m.T)[1:, 1:] for key, m in extra.items()}
+
+
 def compute_connectivity(
         tractogram_path: Path,
         label_volume: np.ndarray,
@@ -231,30 +297,8 @@ def compute_connectivity(
     tract_file = nib.streamlines.load(str(tractogram_path), lazy_load=True)  # keep in mind lazy-load
     # tract_file.tractogram.streamlines is a generator, do not attempt to re-use
 
-    # Record original streamline lengths.
-    streamline_lengths_mm = np.fromiter(
-        length(tract_file.tractogram.streamlines),  # this is dipy.tracking.utils.length, which returns an iterable map
-        dtype=np.float64,
-    )
-
-    # #  Debugging
-    # check_streamline_bounds(
-    #     subsegment(
-    #         tract_file.tractogram.streamlines,
-    #         max_segment_length=max_segment_mm,
-    #     ),
-    #     affine,
-    #     label_volume.shape,
-    # ) Needed padding of 16 voxels
-
     # Add intermediate points so streamline segments do not skip small ROIs.
     dense_streamlines_gen = subsegment(tract_file.tractogram.streamlines, max_segment_length=max_segment_mm)
-
-    # padded_labels, padded_affine = pad_inferior_z(
-    #     label_volume,
-    #     affine,
-    #     pad_voxels=16,
-    # )
 
     inv_affine = np.linalg.inv(affine)
 
@@ -266,10 +310,6 @@ def compute_connectivity(
         min_vox = np.minimum(min_vox, vox.min(axis=0))
         max_vox = np.maximum(max_vox, vox.max(axis=0))
 
-    print("Image shape:", label_volume.shape)
-    print("Minimum streamline voxel:", min_vox)
-    print("Maximum streamline voxel:", max_vox)
-
     shape = np.asarray(label_volume.shape)
     pad_before = np.maximum(0, np.ceil(-min_vox).astype(int) + 1)
     pad_after = np.maximum(0, np.ceil(max_vox - (shape - 1)).astype(int) + 1)
@@ -279,41 +319,9 @@ def compute_connectivity(
     padded_affine = affine.copy()
     padded_affine[:3, 3] -= affine[:3, :3] @ pad_before
 
-    counts2D, edge_map = connectivity_matrix(dense_streamlines_gen,
-                                             affine=padded_affine,
-                                             label_volume=padded_labels,
-                                             inclusive=True,
-                                             symmetric=True,
-                                             return_mapping=True)
-
-    # QC Check
-    print(edge_map.get((0,0), None))
-    print(edge_map.get((10,10), None))
-
-
-    mean_length = np.zeros(counts2D.shape)
-    median_length = np.zeros(counts2D.shape)
-    sum_inv_length = np.zeros(counts2D.shape)
-
-
-    for (i, j), indices in edge_map.items():
-        slens = streamline_lengths_mm[indices]
-
-        ml = np.mean(slens)
-        mean_length[i][j] = ml
-        mean_length[j][i] = ml
-
-        mn = np.median(slens)
-        median_length[i][j] = mn
-        median_length[j][i] = mn
-
-        si = np.reciprocal(slens).sum()
-        sum_inv_length[i][j] = si
-        sum_inv_length[j][i] = si
-
-
-
     centers = nodes[["x", "y", "z"]].to_numpy(dtype=float)
+    counts2D, edge_map, intervoi = connectivity_with_intervoi_lengths(
+        dense_streamlines_gen, padded_affine, padded_labels, centers)
 
     euclidean_distance = np.linalg.norm(
         centers[:, None, :] - centers[None, :, :],
@@ -322,10 +330,8 @@ def compute_connectivity(
 
     matrices = {
         "streamline_count": counts2D[1:, 1:],
-        "mean_streamline_length_mm": mean_length[1:, 1:],
-        "median_streamline_length_mm": median_length[1:, 1:],
-        "sum_inverse_streamline_length": sum_inv_length[1:, 1:],
         "euclidean_contact_distance_mm": euclidean_distance,
+        **intervoi,
     }
 
     names = nodes["name"].astype(str).tolist()
@@ -340,7 +346,7 @@ def compute_connectivity(
         **matrices,
     )
 
-    n_streamlines = len(streamline_lengths_mm)
+    n_streamlines = np.sum([1 for _ in tract_file.tractogram.streamlines])
     connects = np.zeros(n_streamlines, dtype=bool)
     for (i, j), indices in edge_map.items():
         if i > 0 and j > 0:
@@ -349,10 +355,15 @@ def compute_connectivity(
 
     metadata = {
         "tractogram": str(tractogram_path),
-        "total_streamlines": len(streamline_lengths_mm),
+        "total_streamlines": n_streamlines,
         "streamlines_intersecting_two_or_more_rois": n_streamlines_intersecting_2plus_rois,
         "roi_radius_mm": RADIUS_MM,
         "maximum_resampled_segment_mm": max_segment_mm,
+        "intervoi_length_definition": (
+            "Distance along each streamline between the sampled points in each label "
+            "nearest their respective bipolar centers. Shortest arc among ties. "
+            "Sum of reciprocals in 1/mm. Zero for absent edges. Sub-mm counts are QC only."
+        ),
         "connectivity_definition": (
             "Pass-through streamline intersection with "
             "nonoverlapping voxelized contact ROIs."
