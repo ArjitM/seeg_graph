@@ -92,7 +92,7 @@ def between_centrality(G: nx.Graph | nx.DiGraph, directed=False):
         edge_wts = G.edges.data('weight', default=1/(max_wt * 5))
         # nx implementation recommends integer weights
         G_cost.add_weighted_edges_from([(n1, n2, int(100 * max_wt/w)) for (n1, n2, w) in edge_wts])
-        c = nx.edge_betweenness_centrality(G)
+        c = nx.edge_betweenness_centrality(G_cost)
         return c
 
     else:
@@ -120,9 +120,9 @@ def between_centrality(G: nx.Graph | nx.DiGraph, directed=False):
             return between_centrality(G_forward, directed=False), between_centrality(G_backward, directed=False)
 
 
-def roughness(G: nx.Graph, x: npt.ArrayLike, nodelist: npt.ArrayLike, rayleigh=True, normalized=True):
+def roughness(G: nx.Graph, x: npt.ArrayLike, nodelist: npt.ArrayLike, rayleigh=True, degree_weighted=False):
     x = np.array(x)
-    if not normalized:
+    if not degree_weighted:
         # L = D - A
         L = nx.laplacian_matrix(G, nodelist).toarray()
         D = L.diagonal() * np.identity(L.shape[0])
@@ -135,6 +135,41 @@ def roughness(G: nx.Graph, x: npt.ArrayLike, nodelist: npt.ArrayLike, rayleigh=T
     quad_form = x.T @ L @ x
 
     return quad_form / norm if rayleigh else quad_form
+
+
+def graph_spectrum(G, nodelist, x):
+
+    L = nx.normalized_laplacian_matrix(G, nodelist).toarray()
+    eigenvalues, U = np.linalg.eigh(L)
+    eigenvalues = np.clip(eigenvalues, 0, None)
+
+    coefficients = U.T @ x
+    energy = np.abs(coefficients)**2
+    total_energy = energy.sum()
+
+    if total_energy == 0:
+        raise ValueError("Graph signal has zero energy")
+
+    p = energy / total_energy
+
+    centroid = np.sum(eigenvalues * p)
+    variance = np.sum(p * (eigenvalues - centroid)**2)
+
+    entropy = -1 * np.sum(p[p > 0] * np.log(p[p > 0]))
+
+    return {
+        "eigenvalues": eigenvalues,
+        "eigenvectors": U,
+        "coefficients": coefficients,
+        "energy": energy,
+        "normalized_energy": p,
+        "roughness": centroid,
+        "spectral_variance": variance,
+        "spectral_entropy": entropy / np.log(len(p)),
+        "median_frequency": eigenvalues[
+            np.searchsorted(np.cumsum(p), 0.5)
+        ]
+    }
 
 
 def synchronizability(G: nx.Graph):
@@ -156,7 +191,7 @@ def _substitute_node(G: nx.Graph, node, scaffold: nx.Graph) -> nx.Graph:
         raise ValueError("Graph must be undirected.")
     G_new = G.copy()
     G_new.remove_edges_from(list(G.edges(node)))
-    G_new.add_weighted_edges_from(scaffold.edges(node))
+    G_new.add_weighted_edges_from(scaffold.edges(node, data='weight'))
     return G_new
 
 

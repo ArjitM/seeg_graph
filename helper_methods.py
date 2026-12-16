@@ -4,7 +4,8 @@ from nibabel.affines import apply_affine
 from collections.abc import Iterable
 
 
-def getBipolarChannels(channels: list[str], allow_missing=True, exclude_pairs: Iterable[str] | None=None, native_leads=True):
+def getBipolarChannels(channels: list[str], *, allow_missing=True, exclude_pairs: Iterable[str] | None=None,
+                       native_leads=True, adjacent_prune=False):
     """
     Return bipolar channels from a list of channels, named as LeadNum format.
     :param channels: all channels, can be multiple electrodes
@@ -79,6 +80,8 @@ def getBipolarChannels(channels: list[str], allow_missing=True, exclude_pairs: I
             raise ValueError("missing contacts")
 
         contig_locations = np.where(np.diff(contacts) == 1)[0]
+        if adjacent_prune:
+            contig_locations = contig_locations[::2]
         to_use = [contacts[ii] for ii in contig_locations
                   if contacts[ii] not in exclude_contacts_by_lead.get(lead, list())]
 
