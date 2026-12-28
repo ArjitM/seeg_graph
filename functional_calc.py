@@ -364,6 +364,69 @@ def _bandpower(signal1d, fs):
     return band_powers
 
 
+def _spectral_features(signal1d, fs, f_min=5, f_max=55):
+
+    nperseg = min(len(signal1d), int(round(2 * fs)))
+    f, psd = scipy.signal.welch(signal1d, fs=fs, nperseg=nperseg, noverlap=nperseg // 2, detrend='constant')
+
+    features = {
+        'aperiodic_exponent': np.nan,
+        'aperiodic_offset': np.nan,
+        'aperiodic_r_squared': np.nan,
+        'aperiodic_error': np.nan
+    }
+
+    # Observed bandpower
+    for band, (low, high) in FREQ_BANDS.items():
+        mask = (f >= low) & (f < high)
+
+        features[f'{band}_power'] = (scipy.integrate.trapezoid(psd[mask], x=f[mask])
+                                     if high < fs / 2 and mask.sum() >= 2 else np.nan)
+
+        features[f'{band}_osc_power'] = np.nan
+        features[f'{band}_ap_power'] = np.nan
+
+    # Fit spectral model
+    mask = (f >= f_min) & (f <= f_max)
+    freqs, spectrum = f[mask], psd[mask]
+
+    if len(freqs) < 10 or not np.all(np.isfinite(spectrum) & (spectrum > 0)):
+        return features
+
+    fm = FOOOF(peak_width_limits=(1, 12), max_n_peaks=6,
+               aperiodic_mode='fixed', verbose=False)
+
+    fm.fit(freqs, spectrum)
+
+    if not fm.has_model:
+        return features
+
+    offset, exponent = fm.aperiodic_params_
+
+    features.update({
+        'aperiodic_exponent': exponent,
+        'aperiodic_offset': offset,
+        'aperiodic_r_squared': fm.r_squared_,
+        'aperiodic_error': fm.error_
+    })
+
+    # Separate components in linear power space
+    ap_psd = fm.get_model('aperiodic', space='linear')
+    osc_psd = fm.get_model('peak', space='linear')
+
+    # Integrate each component within frequency bands
+    for band, (low, high) in FREQ_BANDS.items():
+        if low < freqs[0] or high > freqs[-1]:
+            continue
+        mask = (freqs >= low) & (freqs < high)
+        if mask.sum() < 2:
+            continue
+        features[f'{band}_osc_power'] = scipy.integrate.trapezoid(osc_psd[mask], x=freqs[mask])
+        features[f'{band}_ap_power'] = scipy.integrate.trapezoid(ap_psd[mask], x=freqs[mask])
+
+    return features
+
+
 def _entropy(signal1d, fs, bins=64):
     # Amplitude-histogram entropy in nats; not temporal entropy or spectral entropy.
     counts, _ = np.histogram(signal1d, bins=bins)
@@ -373,10 +436,12 @@ def _entropy(signal1d, fs, bins=64):
 def _node_features(signal2d: np.ndarray, fs, ch_names, ap_range=(5.0, 55.0)) -> pd.DataFrame:
     rows = []
     for ch, sig_ch in zip(ch_names, signal2d):
-        exponent, r2, error = _aperiodic_fit(sig_ch, fs, *ap_range)
-        rows.append({'ch_name': ch, 'aperiodic_exponent': exponent, 'aperiodic_r_squared': r2,
-                     'aperiodic_error': error, 'entropy': _entropy(sig_ch, fs),
-                     **_bandpower(sig_ch, fs)})
+
+        rows.append({'ch_name': ch, 'entropy': _entropy(sig_ch, fs), **_spectral_features(sig_ch, fs, *ap_range)})
+        # exponent, r2, error = _aperiodic_fit(sig_ch, fs, *ap_range)
+        # rows.append({'ch_name': ch, 'aperiodic_exponent': exponent, 'aperiodic_r_squared': r2,
+        #              'aperiodic_error': error, 'entropy': _entropy(sig_ch, fs),
+        #              **_bandpower(sig_ch, fs)})
     return pd.DataFrame(rows)
 
 
@@ -648,13 +713,19 @@ if __name__ == '__main__':
     print("Time elapsed >>>> ", t2 - t1)
 
 '''
-python functional_calc.py "/Users/arjit/Documents/_Lab/thalamic_stim/UChicago_SEEG_Data/electrophys/Seizure & Resting-State Data/iEEG001_SZ_1.EDF" \
-  --seizure_files "/Users/arjit/Documents/_Lab/thalamic_stim/UChicago_SEEG_Data/electrophys/Seizure & Resting-State Data/iEEG001_SZ_3.EDF" \
-   "/Users/arjit/Documents/_Lab/thalamic_stim/UChicago_SEEG_Data/electrophys/Seizure & Resting-State Data/iEEG001_SZ_5.EDF"\
+python functional_calc.py \
+  --seizure_files "/Users/arjit/Documents/_Lab/thalamic_stim/UChicago_SEEG_Data/electrophys/Seizure & Resting-State Data/iEEG001_SZ_1.EDF" \
+   "/Users/arjit/Documents/_Lab/thalamic_stim/UChicago_SEEG_Data/electrophys/Seizure & Resting-State Data/iEEG001_SZ_3.EDF" \
+   "/Users/arjit/Documents/_Lab/thalamic_stim/UChicago_SEEG_Data/electrophys/Seizure & Resting-State Data/iEEG001_SZ_5.EDF" \
   --interictal_file \
   "/Users/arjit/Documents/_Lab/thalamic_stim/UChicago_SEEG_Data/electrophys/Seizure & Resting-State Data/iEEG001_RSno1.EDF" \
   --patient_id iEEG001 \
-  --output_dir "/Users/arjit/Documents/_Lab/thalamic_stim/UChicago_SEEG_Data/derivatives/iEEG001/seeg/"
+  --output_dir "/Users/arjit/Documents/_Lab/thalamic_stim/UChicago_SEEG_Data/derivatives/iEEG001/seeg_test/" \
+  --skip_connectivity \
+  --skip_recruitment \
+  --skip_ica \
+  --ap_range 4 60
 '''
 # --skip_connectivity
+# --skip_recruitment
 # --skip_ica
