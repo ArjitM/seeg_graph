@@ -158,12 +158,12 @@ def analyze(x, fs, pairs, bands, out, patient, baseline):
             rows.append(dict(patient=patient, start_s=start, stop_s=start+10, band=band,
                              seizures=len(x), edges=len(i), ppc=scores['ppc'][:, n].mean(),
                              pli2_unbiased=scores['pli2_unbiased'][:, n].mean()))
-        tmp = out / 'summary.tmp'
+        tmp = out / 'sz_stereotypy.tmp'
         with tmp.open('w', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
-        tmp.replace(out / 'summary.csv')
+        tmp.replace(out / 'sz_stereotypy.csv')
 
 
 def main():
